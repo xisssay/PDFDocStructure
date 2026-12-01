@@ -1,0 +1,266 @@
+"""Локальный стенд для просмотра PDF и результата восстановления структуры."""
+import argparse
+import gzip
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import fitz
+
+from hierarchy import NAMED, NUMBER, ROOT as SECTION_ROOT
+from main_body import BACK, build_tree
+
+ROOT = Path(__file__).resolve().parent
+
+
+def review_outline(rows):
+    headings = [r for r in rows if r['modality'] == 'heading']
+    cover = [r for r in headings if r['page'] == 1]
+    contents = next((r for r in headings if r['text_clean'].strip().casefold()
+                     in ('оглавление', 'содержание')), None)
+    group_cover = (len(cover) > 1 and contents and contents['page'] == 2
+                   and not any(NUMBER.match(r['text_clean'].strip())
+                               or SECTION_ROOT.match(r['text_clean'].strip()) for r in cover))
+    nodes = [['viewer:cover', '', 'Титульный лист', 1]] if group_cover else []
+    stack = []
+    appendix = ''
+    for r in headings:
+        key, title, page = r['block_id'], r['text_clean'].strip(), r['page']
+        name = title.casefold()
+        section = SECTION_ROOT.match(title)
+        number = NUMBER.match(title)
+        parent = ''
+        if group_cover and page == 1:
+            parent = 'viewer:cover'
+        elif section or name in NAMED or BACK.fullmatch(name):
+            stack.clear()
+            appendix = key if section and section[2] else ''
+            if section:
+                stack.append((section[1] or section[2].upper(), key))
+        elif number:
+            code = number[1]
+            while stack and not code.startswith(stack[-1][0] + '.'):
+                stack.pop()
+            parent = stack[-1][1] if stack else appendix
+            stack.append((code, key))
+        else:
+            parent = appendix
+        nodes.append([key, parent, title, page])
+    return nodes
+
+
+def analyze(pdf, folder):
+    with fitz.open(pdf) as doc:
+        if not doc.is_pdf or doc.needs_pass or not len(doc):
+            raise ValueError('Нужен PDF с доступными страницами без пароля.')
+        ocr = any(len(page.get_text().strip()) < 20 and page.get_image_info() for page in doc)
+    args = [sys.executable, str(ROOT / 'experiment.py'), str(pdf),
+            str(folder), '--models', str(ROOT / 'models')]
+    if ocr:
+        args.append('--ocr')
+    subprocess.run(args, env=dict(os.environ, HF_HUB_OFFLINE='1'), check=True)
+    with gzip.open(folder / (pdf.stem + '_1-end.json.gz'), 'rt') as f:
+        raw = json.load(f)['blocks']
+    if raw:
+        bounds, rows, _ = build_tree(raw, None if ocr else pdf)
+    else:
+        bounds, rows = {'status': 'review'}, []
+    review = bounds['status'] == 'review'
+    if review:
+        nodes = review_outline(rows)
+    else:
+        nodes = [[r['block_id'], r['tree_parent_id'], r.get('tree_title') or r['text_clean'], r['page']]
+                 for r in rows if r['zone'] == 'main' and r['tree_type'] == 'heading']
+    (folder / 'outline.json').write_text(json.dumps(dict(review=review, ocr=ocr, nodes=nodes)))
+
+
+class Viewer:
+    def __init__(self, root):
+        self.root = root
+        self.doc = self.process = self.temp = None
+        self.page = 0
+        self.render_timer = None
+        self.pages = {}
+        root.title('Дерево PDF')
+        root.geometry('1120x760')
+        root.minsize(650, 420)
+        bar = ttk.Frame(root, padding=12)
+        bar.pack(fill='x')
+        self.open_button = ttk.Button(bar, text='Открыть PDF…', command=self.choose)
+        self.open_button.pack(side='left')
+        self.name = ttk.Label(bar, text='Выберите документ', padding=(16, 0))
+        self.name.pack(side='left')
+        self.loading = tk.Frame(root, bg='#17365a', padx=16, pady=12)
+        self.stage = tk.Label(self.loading, bg='#17365a', fg='white',
+                              font=('TkDefaultFont', 13, 'bold'), anchor='w')
+        self.stage.pack(fill='x')
+        self.progress = ttk.Progressbar(self.loading, mode='indeterminate')
+        self.progress.pack(fill='x', pady=(7, 0))
+        panes = ttk.Panedwindow(root, orient='horizontal')
+        self.panes = panes
+        panes.pack(fill='both', expand=True)
+        left = ttk.Frame(panes, padding=8, width=360)
+        right = ttk.Frame(panes, padding=8)
+        panes.add(left, weight=1)
+        panes.add(right, weight=2)
+        self.heading = ttk.Label(left, text='Дерево разделов', font=('TkDefaultFont', 12, 'bold'))
+        self.heading.pack(anchor='w', pady=(0, 8))
+        self.tree = ttk.Treeview(left, columns=('page',), selectmode='browse')
+        self.tree.heading('#0', text='Заголовок', anchor='w')
+        self.tree.heading('page', text='Стр.')
+        self.tree.column('#0', width=320, minwidth=170)
+        self.tree.column('page', width=45, stretch=False, anchor='e')
+        scroll = ttk.Scrollbar(left, orient='vertical', command=self.tree.yview)
+        scroll.pack(side='right', fill='y')
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', self.select_node)
+        nav = ttk.Frame(right)
+        nav.pack(fill='x', pady=(0, 8))
+        self.prev = ttk.Button(nav, text='← Назад', command=lambda: self.show(self.page - 1))
+        self.prev.pack(side='left')
+        self.counter = ttk.Label(nav, text='Оригинал PDF', anchor='center')
+        self.counter.pack(side='left', expand=True)
+        self.next = ttk.Button(nav, text='Вперёд →', command=lambda: self.show(self.page + 1))
+        self.next.pack(side='right')
+        self.canvas = tk.Canvas(right, background='#e2e8f0', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
+        self.canvas.bind('<Configure>', self.resize)
+        self.status = ttk.Label(root, text='Откройте PDF, чтобы построить дерево.', padding=10,
+                                wraplength=800)
+        self.status.pack(fill='x')
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.show(0)
+
+    def resize(self, event):
+        if self.render_timer:
+            self.root.after_cancel(self.render_timer)
+        self.render_timer = self.root.after(100, self.render)
+
+    def render(self):
+        self.render_timer = None
+        if self.doc is None:
+            return
+        page = self.doc[self.page]
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        scale = max(0.01, min((w - 12) / page.rect.width, (h - 12) / page.rect.height))
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+        self.photo = tk.PhotoImage(data=pix.tobytes('ppm'), format='PPM')
+        self.canvas.delete('all')
+        self.canvas.create_image(w / 2, h / 2, image=self.photo)
+
+    def show(self, index):
+        count = len(self.doc) if self.doc is not None else 0
+        self.page = max(0, min(index, count - 1))
+        self.prev.configure(state='normal' if self.page > 0 else 'disabled')
+        self.next.configure(state='normal' if self.page + 1 < count else 'disabled')
+        if count:
+            self.counter.configure(text=f'Страница {self.page + 1} из {count}')
+            self.render()
+
+    def select_node(self, event):
+        selected = self.tree.selection()
+        if selected:
+            self.show(self.pages[selected[0]] - 1)
+            self.status.configure(text=self.tree.item(selected[0], 'text'))
+
+    def choose(self):
+        path = filedialog.askopenfilename(filetypes=[('Документы PDF', '*.pdf *.PDF'), ('Все файлы', '*')])
+        if path:
+            self.open(Path(path))
+
+    def open(self, pdf):
+        try:
+            doc = fitz.open(pdf)
+            if not doc.is_pdf or doc.needs_pass or not len(doc):
+                doc.close()
+                raise ValueError('Нужен PDF с доступными страницами без пароля.')
+        except Exception as exc:
+            messagebox.showerror('Не удалось открыть PDF', str(exc))
+            return
+        if self.doc is not None:
+            self.doc.close()
+        self.doc = doc
+        self.tree.delete(*self.tree.get_children())
+        self.pages.clear()
+        self.name.configure(text=pdf.name)
+        self.heading.configure(text='Дерево разделов')
+        self.status.configure(text='Во время обработки можно листать оригинал.')
+        self.show(0)
+        self.temp = tempfile.TemporaryDirectory()
+        folder = Path(self.temp.name)
+        with (folder / 'run.log').open('w') as output:
+            self.process = subprocess.Popen([sys.executable, __file__, '--analyze', str(folder), str(pdf.resolve())],
+                                            stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        self.blocks_file = folder / (pdf.resolve().stem + '_1-end.json.gz')
+        self.stage.configure(text='Читаем PDF и извлекаем блоки…')
+        self.loading.pack(before=self.panes, fill='x')
+        self.progress.start(15)
+        self.open_button.configure(state='disabled')
+        self.root.after(400, self.poll)
+
+    def poll(self):
+        if self.process.poll() is None:
+            if self.blocks_file.exists():
+                self.stage.configure(text='Строим дерево разделов…')
+            self.root.after(400, self.poll)
+            return
+        self.progress.stop()
+        self.loading.pack_forget()
+        folder = Path(self.temp.name)
+        try:
+            if self.process.returncode:
+                raise RuntimeError((folder / 'run.log').read_text(errors='replace')[-2200:])
+            data = json.loads((folder / 'outline.json').read_text())
+            for key, parent, title, page in data['nodes']:
+                self.tree.insert(parent, 'end', iid=key, text=title, values=(page,), open=False)
+                self.pages[key] = page
+            if data['review']:
+                self.heading.configure(text='Предварительное дерево')
+                msg = 'Границы требуют проверки. Раскройте ветку стрелкой слева.'
+            else:
+                msg = 'Дерево построено. Выберите раздел, чтобы открыть его страницу.'
+            mode = 'Tesseract rus+eng' if data['ocr'] else 'Текст PDF'
+            self.status.configure(text=f'{mode} · Узлов: {len(self.pages)}. {msg}')
+        except Exception as exc:
+            self.status.configure(text='Обработка завершилась ошибкой. Можно открыть другой PDF.')
+            messagebox.showerror('Ошибка обработки', str(exc))
+        finally:
+            self.process = None
+            self.temp.cleanup()
+            self.temp = None
+            self.open_button.configure(state='normal')
+
+    def close(self):
+        if self.process and self.process.poll() is None:
+            import signal
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait()
+        if self.temp:
+            self.temp.cleanup()
+        if self.doc is not None:
+            self.doc.close()
+        self.root.destroy()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('pdf', type=Path, nargs='?')
+    parser.add_argument('--analyze', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.analyze:
+        analyze(args.pdf, args.analyze)
+    else:
+        window = tk.Tk()
+        viewer = Viewer(window)
+        if args.pdf:
+            window.after_idle(lambda: viewer.open(args.pdf))
+        window.mainloop()

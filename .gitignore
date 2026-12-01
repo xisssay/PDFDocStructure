@@ -1,0 +1,12 @@
+.venv/
+.runtime/
+models/
+out/
+__pycache__/
+*.pyc
+*.pdf
+*.gz
+*.zip
+*.csv
+*.tsv
+.env

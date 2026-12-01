@@ -1,0 +1,5 @@
+docling==2.152.0
+docling-core==2.108.0
+PyMuPDF==1.27.2.3
+pdfplumber
+pikepdf
