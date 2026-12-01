@@ -1,0 +1,16 @@
+name: Windows viewer checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  viewer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyMuPDF
+      - run: python -m unittest discover -v
+      - name: Open and close the viewer
+        run: python -c "import tkinter as tk; from gui import Viewer; root=tk.Tk(); viewer=Viewer(root); root.update(); viewer.close()"

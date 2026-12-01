@@ -64,7 +64,7 @@ def analyze(pdf, folder):
     if ocr:
         args.append('--ocr')
     subprocess.run(args, env=dict(os.environ, HF_HUB_OFFLINE='1'), check=True)
-    with gzip.open(folder / (pdf.stem + '_1-end.json.gz'), 'rt') as f:
+    with gzip.open(folder / (pdf.stem + '_1-end.json.gz'), 'rt', encoding='utf-8') as f:
         raw = json.load(f)['blocks']
     if raw:
         bounds, rows, _ = build_tree(raw, None if ocr else pdf)
@@ -196,7 +196,8 @@ class Viewer:
         folder = Path(self.temp.name)
         with (folder / 'run.log').open('w') as output:
             self.process = subprocess.Popen([sys.executable, __file__, '--analyze', str(folder), str(pdf.resolve())],
-                                            stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                                            stdout=output, stderr=subprocess.STDOUT, start_new_session=os.name != 'nt',
+                                            env=dict(os.environ, PYTHONIOENCODING='utf-8'))
         self.blocks_file = folder / (pdf.resolve().stem + '_1-end.json.gz')
         self.stage.configure(text='Читаем PDF и извлекаем блоки…')
         self.loading.pack(before=self.panes, fill='x')
@@ -215,7 +216,7 @@ class Viewer:
         folder = Path(self.temp.name)
         try:
             if self.process.returncode:
-                raise RuntimeError((folder / 'run.log').read_text(errors='replace')[-2200:])
+                raise RuntimeError((folder / 'run.log').read_text(encoding='utf-8', errors='replace')[-2200:])
             data = json.loads((folder / 'outline.json').read_text())
             for key, parent, title, page in data['nodes']:
                 self.tree.insert(parent, 'end', iid=key, text=title, values=(page,), open=False)
@@ -238,11 +239,18 @@ class Viewer:
 
     def close(self):
         if self.process and self.process.poll() is None:
-            import signal
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if os.name == 'nt':
+                result = subprocess.run(['taskkill', '/PID', str(self.process.pid), '/T', '/F'],
+                                        capture_output=True)
+                if result.returncode and self.process.poll() is None:
+                    messagebox.showerror('Ошибка закрытия', 'Не удалось остановить обработку PDF.')
+                    return
+            else:
+                import signal
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             self.process.wait()
         if self.temp:
             self.temp.cleanup()

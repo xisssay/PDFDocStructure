@@ -6,6 +6,28 @@
 
 *Пример для демонстрации создан специально для этого README.*
 
+## Windows 10 и 11 (x64)
+
+1. Скачайте проект через **Code → Download ZIP** и распакуйте в обычную папку.
+2. Установите 64-разрядный Python 3.12 с компонентами Tcl/Tk и Python Launcher. Установите также Poppler, а для сканов — Tesseract. В PowerShell можно использовать команды ниже. При установке Tesseract выберите русский язык в дополнительных языковых данных.
+
+```powershell
+winget install -e --id Python.Python.3.12
+winget install -e --id oschwartz10612.Poppler
+winget install -e --id UB-Mannheim.TesseractOCR --interactive
+```
+
+3. Вновь откройте PowerShell в распакованной папке. Проверьте `pdftotext -v`, `pdftohtml -v` и `tesseract --list-langs`. Для сканов в списке должны быть `rus` и `eng`. Если команда не найдена, добавьте папку с её EXE в пользовательский `Path` (обычно `Library\bin` у Poppler и `C:\Program Files\Tesseract-OCR` у Tesseract), затем откройте новое окно PowerShell. [Пакет Poppler](https://github.com/microsoft/winget-pkgs/tree/master/manifests/o/oschwartz10612/Poppler) · [Пакет Tesseract](https://github.com/microsoft/winget-pkgs/tree/master/manifests/u/UB-Mannheim/TesseractOCR)
+4. Один раз подготовьте окружение и скачайте веса:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\docling-tools.exe models download layout -o models
+```
+
+5. Откройте **start-windows.cmd** двойным щелчком. На этот файл также можно перетащить один PDF. Для команд экспорта ниже используйте `.\.venv\Scripts\python.exe` вместо `python`.
+
 ## Установка на Linux
 
 Нужны Python, Tk для графического окна, утилиты Poppler и Tesseract с русским и английским языками. Для Ubuntu или Debian:
@@ -57,4 +79,4 @@ python main_body.py out/document_1-end.json.gz out/tree.json.gz --pdf document.p
 python -m unittest discover -v
 ```
 
-Для визуального просмотра нужен графический сеанс Linux. В терминале без графического сеанса доступен экспорт. PDF с паролем нужно предварительно разблокировать.
+Для визуального просмотра нужен графический сеанс Windows или Linux. В терминале без графического сеанса доступен экспорт. PDF с паролем нужно предварительно разблокировать.
