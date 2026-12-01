@@ -4,6 +4,7 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from statistics import median
 
 from heading_evidence import key
 
@@ -62,6 +63,47 @@ def heading_styles(pdf, candidates):
             if weights and key(''.join(text)) == key(row['text_clean']):
                 styles[row['block_id']] = weights.most_common(1)[0][0]
     return styles
+
+
+def bold_headings(pdf, candidates, *, centered=False):
+    """Confirm Docling heading candidates against the PDF text and geometry."""
+    if not candidates:
+        return set()
+    import fitz
+
+    confirmed = set()
+    centers = {}
+    with fitz.open(pdf) as document:
+        for row in candidates:
+            box = row.get('bbox')
+            if not box or not 1 <= row['page'] <= len(document):
+                continue
+            page = document[row['page'] - 1]
+            if page.rotation:
+                continue
+            left, right = box['l'], box['r']
+            middle = (left + right) / 2
+            if centered and abs(middle - page.rect.width / 2) > 3:
+                if row['page'] not in centers:
+                    # Use long lines to find the center of the text area on asymmetric pages.
+                    long_lines = [(line['bbox'][0] + line['bbox'][2]) / 2
+                                  for block in page.get_text('dict')['blocks']
+                                  for line in block.get('lines', ())
+                                  if line['bbox'][2] - line['bbox'][0] >= page.rect.width * .63]
+                    centers[row['page']] = median(long_lines) if len(long_lines) >= 5 else page.rect.width / 2
+                if abs(middle - centers[row['page']]) > 3:
+                    continue
+            top, bottom = sorted((box['t'], box['b']))
+            if box['coord_origin'] == 'BOTTOMLEFT':
+                top, bottom = page.rect.height - bottom, page.rect.height - top
+            clip = fitz.Rect(left - 2, top - 2, right + 2, bottom + 2)
+            spans = [span for block in page.get_text('dict', clip=clip)['blocks']
+                     for line in block.get('lines', ()) for span in line['spans'] if span['text'].strip()]
+            title = ' '.join(filter(None, (row.get('list_marker'), row['text_clean'])))
+            if (spans and all(span['flags'] & fitz.TEXT_FONT_BOLD for span in spans)
+                    and key(' '.join(span['text'] for span in spans)) == key(title)):
+                confirmed.add(row['block_id'])
+    return confirmed
 
 
 def font_sections(pdf, rows, front, back, start, end):

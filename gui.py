@@ -7,19 +7,22 @@ import subprocess
 import sys
 import tempfile
 import tkinter as tk
+from collections import defaultdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import fitz
 
-from hierarchy import NAMED, NUMBER, ROOT as SECTION_ROOT
+from object_refs import MENTION, bibliography_references, mention_kind, mention_number, resolve_references
+from hierarchy import FURNITURE, NAMED, NUMBER, ROOT as SECTION_ROOT
 from main_body import BACK, build_tree
+from section_chunks import section_fragments
 
 ROOT = Path(__file__).resolve().parent
 
 
 def review_outline(rows):
-    headings = [r for r in rows if r['modality'] == 'heading']
+    headings = [r for r in rows if r['modality'] == 'heading' and not FURNITURE.fullmatch(r['text_clean'].strip())]
     cover = [r for r in headings if r['page'] == 1]
     contents = next((r for r in headings if r['text_clean'].strip().casefold()
                      in ('оглавление', 'содержание')), None)
@@ -76,7 +79,25 @@ def analyze(pdf, folder):
     else:
         nodes = [[r['block_id'], r['tree_parent_id'], r.get('tree_title') or r['text_clean'], r['page']]
                  for r in rows if r['zone'] == 'main' and r['tree_type'] == 'heading']
-    (folder / 'outline.json').write_text(json.dumps(dict(review=review, ocr=ocr, nodes=nodes)))
+    sections = {s['heading_id']: s['blocks'] for s in section_fragments(rows, review=review)
+                if s['heading_id'] is not None}
+    linked_pages = defaultdict(dict)
+    references = {
+        'figure': resolve_references(rows, 'figure'),
+        'table': resolve_references(rows, 'table'),
+        'bibliography': bibliography_references(rows, pdf),
+    }
+    for kind, links in references.items():
+        for link in links:
+            if link['status'] == 'resolved':
+                token = kind + ':' + link['number']
+                linked_pages[link['source_block_id']][token] = link['target_page']
+    for blocks in sections.values():
+        for block in blocks:
+            if block['block_id'] in linked_pages:
+                block['reference_pages'] = linked_pages[block['block_id']]
+    (folder / 'outline.json').write_text(json.dumps(dict(review=review, ocr=ocr, nodes=nodes,
+                                                        sections=sections)))
 
 
 class Viewer:
@@ -86,6 +107,8 @@ class Viewer:
         self.page = 0
         self.render_timer = None
         self.pages = {}
+        self.sections = {}
+        self.review = False
         root.title('Дерево PDF')
         root.geometry('1120x760')
         root.minsize(650, 420)
@@ -120,7 +143,29 @@ class Viewer:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(fill='both', expand=True)
         self.tree.bind('<<TreeviewSelect>>', self.select_node)
-        nav = ttk.Frame(right)
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill='both', expand=True)
+        self.tabs.enable_traversal()
+        pdf_view = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        text_view = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(pdf_view, text='Оригинал PDF')
+        self.tabs.add(text_view, text='Текст раздела')
+        self.section_label = ttk.Label(text_view)
+        self.section_label.pack(fill='x', pady=(0, 6))
+        self.reference_controls = ttk.Frame(text_view)
+        self.reference_picker = ttk.Combobox(self.reference_controls, state='readonly')
+        self.reference_picker.pack(side='left', fill='x', expand=True)
+        self.reference_picker.bind('<Return>', self.jump_to_picked_reference)
+        ttk.Button(self.reference_controls, text='Открыть ссылку',
+                   command=self.jump_to_picked_reference).pack(side='left', padx=(6, 0))
+        self.section_text = tk.Text(text_view, wrap='word', width=1, height=1, padx=10, pady=10,
+                                    state='disabled')
+        text_scroll = ttk.Scrollbar(text_view, orient='vertical', command=self.section_text.yview)
+        text_scroll.pack(side='right', fill='y')
+        self.section_text.configure(yscrollcommand=text_scroll.set)
+        self.section_text.pack(fill='both', expand=True)
+        self.show_section()
+        nav = ttk.Frame(pdf_view)
         nav.pack(fill='x', pady=(0, 8))
         self.prev = ttk.Button(nav, text='← Назад', command=lambda: self.show(self.page - 1))
         self.prev.pack(side='left')
@@ -128,7 +173,7 @@ class Viewer:
         self.counter.pack(side='left', expand=True)
         self.next = ttk.Button(nav, text='Вперёд →', command=lambda: self.show(self.page + 1))
         self.next.pack(side='right')
-        self.canvas = tk.Canvas(right, background='#e2e8f0', highlightthickness=0)
+        self.canvas = tk.Canvas(pdf_view, background='#e2e8f0', highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', self.resize)
         self.status = ttk.Label(root, text='Откройте PDF, чтобы построить дерево.', padding=10,
@@ -168,6 +213,69 @@ class Viewer:
         if selected:
             self.show(self.pages[selected[0]] - 1)
             self.status.configure(text=self.tree.item(selected[0], 'text'))
+            self.show_section(selected[0])
+
+    def show_section(self, key=None):
+        blocks = self.sections.get(key)
+        label = 'Предварительное дерево' if self.review else 'Текст между заголовками'
+        if blocks:
+            first, last = blocks[0]['page'], blocks[-1]['page']
+            pages = str(first) if first == last else f'{first}–{last}'
+            label += f' · Страницы PDF {pages}'
+        placeholders = {'table': '[Таблица в оригинале]', 'figure': '[Рисунок в оригинале]',
+                        'formula': '[Формула в оригинале]'}
+        self.section_label.configure(text=label)
+        view = self.section_text
+        view.configure(state='normal')
+        view.delete('1.0', 'end')
+        for tag in view.tag_names():
+            if tag.startswith('reference:'):
+                view.tag_delete(tag)
+        self.reference_options = {}
+        for block in blocks or ():
+            text = (block['clean_text'] or placeholders.get(block['type'], '')).strip()
+            if not text:
+                continue
+            if view.index('end-1c') != '1.0':
+                view.insert('end', '\n\n')
+            cursor = 0
+            for match in MENTION.finditer(text):
+                number = mention_number(match)
+                kind = mention_kind(match)
+                page = block.get('reference_pages', {}).get(kind + ':' + number)
+                if page is None or match['range']:
+                    continue
+                tag = f'reference:{page}'
+                view.tag_configure(tag, foreground='#1b5194', underline=True)
+                view.tag_bind(tag, '<Button-1>', lambda event, p=page: self.jump_to_reference(p))
+                view.insert('end', text[cursor:match.start()])
+                view.insert('end', match[0], tag)
+                cursor = match.end()
+                object_label = {'figure': 'Рисунок', 'table': 'Таблица', 'bibliography': 'Источник'}[kind]
+                self.reference_options[f'{object_label} {number} · стр. {page}'] = page
+            view.insert('end', text[cursor:])
+        if view.index('end-1c') == '1.0':
+            if key is None:
+                text = 'Выберите раздел в дереве.'
+            elif blocks is None:
+                text = 'Выберите вложенный заголовок.'
+            else:
+                text = 'После заголовка нет собственного текста.'
+            view.insert('end', text)
+        view.configure(state='disabled')
+        if self.reference_options:
+            self.reference_picker.configure(values=list(self.reference_options))
+            self.reference_picker.current(0)
+            self.reference_controls.pack(before=view, fill='x', pady=(0, 6))
+        else:
+            self.reference_controls.pack_forget()
+
+    def jump_to_picked_reference(self, event=None):
+        self.jump_to_reference(self.reference_options[self.reference_picker.get()])
+
+    def jump_to_reference(self, page):
+        self.tabs.select(0)
+        self.show(page - 1)
 
     def choose(self):
         path = filedialog.askopenfilename(filetypes=[('Документы PDF', '*.pdf *.PDF'), ('Все файлы', '*')])
@@ -188,6 +296,10 @@ class Viewer:
         self.doc = doc
         self.tree.delete(*self.tree.get_children())
         self.pages.clear()
+        self.sections.clear()
+        self.review = False
+        self.show_section()
+        self.tabs.select(0)
         self.name.configure(text=pdf.name)
         self.heading.configure(text='Дерево разделов')
         self.status.configure(text='Во время обработки можно листать оригинал.')
@@ -218,6 +330,9 @@ class Viewer:
             if self.process.returncode:
                 raise RuntimeError((folder / 'run.log').read_text(encoding='utf-8', errors='replace')[-2200:])
             data = json.loads((folder / 'outline.json').read_text())
+            self.sections = data['sections']
+            self.review = data['review']
+            self.show_section()
             for key, parent, title, page in data['nodes']:
                 self.tree.insert(parent, 'end', iid=key, text=title, values=(page,), open=False)
                 self.pages[key] = page

@@ -11,7 +11,7 @@ from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions, TesseractCliOcrOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChunker
-from docling_core.types.doc import ContentLayer, DocItemLabel, ListItem
+from docling_core.types.doc import ContentLayer, DocItemLabel, ListItem, PictureItem, TableItem
 from docling_core.types.doc.document import DEFAULT_CONTENT_LAYERS
 from hierarchy import reconstruct
 from section_chunks import chunk_variants
@@ -48,6 +48,8 @@ def extract(doc, name, include_tables=False, native_chunks=None):
                          modality=modality, heading_level=getattr(item, 'level', None),
                          text_clean=getattr(item, 'text', ''), parent_ref=item.parent.cref if item.parent else '',
                          chunk_headings=chunks[item.self_ref]))
+        if isinstance(item, (PictureItem, TableItem)) and item.captions:
+            rows[-1]['caption_ids'] = [ref.cref for ref in item.captions]
         if isinstance(item, ListItem) and item.enumerated and item.marker:
             rows[-1]['list_marker'] = item.marker
         if include_tables and label == 'table':

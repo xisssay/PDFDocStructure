@@ -1,6 +1,135 @@
 """Attach reconstructed section paths to Docling chunks."""
 import json
+import re
+from collections import defaultdict
 from itertools import groupby
+
+from hierarchy import FURNITURE
+
+
+WORD = r'[А-Яа-яЁёA-Za-z]+'
+WRAPPED_WORD = re.compile(rf'({WORD})([-\u00ad])[ \t]*\n[ \t]*({WORD})')
+SOFT_WRAP = re.compile(r'(?<=[А-Яа-яЁёA-Za-z])\u00ad[ \t]+(?=[А-Яа-яЁёA-Za-z])')
+SINGLE_BREAK = re.compile(r'(?<!\n)[ \t]*\n[ \t]*(?![ \t]*\n)')
+PROSE = {'text', 'list_item'}
+EXTRACTED_HYPHEN = re.compile(r'(?<=\w)hyphenminus|hyphenminus(?=\w)')
+
+
+def clean_block(block, known_words):
+    kind, text = block['type'], block['text']
+    if kind == 'footnote':
+        return ''
+    if kind in PROSE or kind == 'caption':
+        text = EXTRACTED_HYPHEN.sub('-', text)
+    if kind not in PROSE:
+        return text
+    if kind == 'list_item':
+        text = re.sub(r'^\u00ad(?=\s)', '•', text)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+
+    def join_wrap(match):
+        left, mark, right = match.groups()
+        if mark == '\u00ad':
+            return left + right
+        if not right.islower() or right.casefold() in {'и', 'или', 'а', 'не', 'либо', 'and', 'or'}:
+            return match[0]
+        joined, hyphenated = (left + right).casefold(), (left + '-' + right).casefold()
+        # shortcut: hard hyphens need a spelling witness in the document until layout or dictionary evidence is available.
+        if joined in known_words and hyphenated not in known_words:
+            return left + right
+        return left + '-' + right
+
+    text = WRAPPED_WORD.sub(join_wrap, text)
+    text = SOFT_WRAP.sub('', text).replace('\u00ad', '')
+    text = re.sub(r'(?m)^[ \t]+$', '', text)
+    return SINGLE_BREAK.sub(' ', text).strip()
+
+
+def running_its_captions(rows):
+    """Match mislabelled ITS running heads against markers on other pages."""
+    markers = defaultdict(list)
+    captions = []
+    seen_pages = set()
+    for row in rows:
+        page = row['page']
+        first = page not in seen_pages
+        seen_pages.add(page)
+        text = ' '.join(row['text_clean'].upper().split())
+        if not text.startswith('ИТС ') or not FURNITURE.fullmatch(text):
+            continue
+        box = row.get('bbox')
+        if not isinstance(box, dict) or box.get('t') is None or not box.get('coord_origin'):
+            continue
+        key = (text, box['coord_origin'])
+        if row['tree_type'] == 'caption':
+            captions.append((key, box, first, row))
+        elif row['tree_type'] in ('page_marker', 'page_header', 'heading', 'text'):
+            markers[key].append((box, first, page))
+    result = set()
+    for key, box, first, row in captions:
+        witnesses = set()
+        for other, other_first, page in markers[key]:
+            if page == row['page']:
+                continue
+            # A landscape page changes the PDF y coordinate of the same running head.
+            same_margin = (first and other_first and other.get('l') is not None
+                           and box.get('l') is not None and abs(box['l'] - other['l']) <= 2)
+            if abs(box['t'] - other['t']) <= 2 or same_margin:
+                witnesses.add(page)
+            if len(witnesses) >= 2:
+                result.add(row['block_id'])
+                break
+    return result
+
+
+def section_fragments(rows, *, review=False):
+    """Build consecutive runs of content with their source blocks in reading order."""
+    rows = list(rows)
+    running_heads = running_its_captions(rows)
+    sections = []
+    fragment = None
+    for row in rows:
+        kind = row['tree_type']
+        if not review and row['zone'] != 'main':
+            fragment = None
+            continue
+        if kind in ('page_marker', 'page_header', 'page_footer', 'toc_entry', 'section_title_part'):
+            continue
+        if row['block_id'] in running_heads:
+            continue
+        if review and kind in ('heading', 'text') and FURNITURE.fullmatch(row['text_clean'].strip()):
+            continue
+
+        heading = row['modality'] == 'heading' if review else kind == 'heading'
+        path = [] if review else json.loads(row['tree_path'])
+        if heading or fragment is None or fragment['tree_path'] != path:
+            fragment = dict(heading_id=row['block_id'] if heading else None,
+                            tree_path=path, blocks=[])
+            sections.append(fragment)
+        if not heading:
+            fragment['blocks'].append(dict(block_id=row['block_id'], page=row['page'],
+                                           type=kind, text=row['text_clean']))
+    known_words = {word.casefold() for section in sections for block in section['blocks']
+                   if block['type'] in PROSE for word in re.findall(rf'{WORD}(?:-{WORD})*', block['text'])}
+    for section in sections:
+        for block in section['blocks']:
+            block['clean_text'] = clean_block(block, known_words)
+        section['clean_text'] = '\n\n'.join(b['clean_text'] for b in section['blocks'] if b['clean_text'])
+        section['text'] = '\n\n'.join(b['text'] for b in section['blocks'] if b['text'])
+    return sections
+
+
+def section_chunks(sections):
+    """Export consecutive section text with provenance for every included block."""
+    chunks = []
+    for section in sections:
+        if not section['tree_path'] or not section['clean_text']:
+            continue
+        blocks = [block for block in section['blocks'] if block['clean_text']]
+        chunks.append(dict(tree_path=section['tree_path'], text=section['clean_text'],
+                           block_ids=[block['block_id'] for block in blocks],
+                           pages=list(dict.fromkeys(block['page'] for block in blocks))))
+    return chunks
 
 
 def chunk_variants(doc, chunker, native_chunks, blocks):

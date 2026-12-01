@@ -65,7 +65,8 @@ def reconstruct(rows, *, numbered_only=False, heading_overrides=(), stop_before=
     for records in groups.values():
         records.sort(key=lambda r: int(r['sequence']))
         book = numbered_only and any(r.get('tree_chapter_number') for r in records)
-        recovered = numbered_sections_in_lists(records)
+        named_tree = numbered_only and any(r.get('tree_named_root') for r in records)
+        recovered = {} if named_tree else numbered_sections_in_lists(records)
         stack = []  # (printed number or section name, block id)
         previous = None
         for r in records:
@@ -85,7 +86,10 @@ def reconstruct(rows, *, numbered_only=False, heading_overrides=(), stop_before=
                         if active_number != number and (r['document_id'], active_ref) in heading_overrides:
                             del stack[i + 1:]
                         break
-            kind = 'heading' if block in heading_overrides else r['modality']
+            kind = r['modality']
+            numbered_subheading = book and r.get('tree_numbered_subheading')
+            if block in heading_overrides or (book and r.get('tree_chapter_number')) or numbered_subheading:
+                kind = 'heading'
             key = None
             restored_number = recovered.get(r['block_id'])
             if kind in ('heading', 'text', 'list_item'):
@@ -103,7 +107,7 @@ def reconstruct(rows, *, numbered_only=False, heading_overrides=(), stop_before=
                     key = restored_number
                 elif kind == 'heading':
                     root = ROOT.match(section_heading(text) if numbered_only else text)
-                    number = NUMBER.match(text)
+                    number = NUMBER.match(r['list_marker'] + ' ' + text if numbered_subheading else text)
                     if book and stack and len(stack[0][0]) == 1 and stack[0][0].isalpha():
                         prefix, sep, tail = text.replace('–', '-').partition('-')
                         if sep and prefix == stack[0][0]:
@@ -111,9 +115,21 @@ def reconstruct(rows, *, numbered_only=False, heading_overrides=(), stop_before=
                     if book and not number:
                         number = re.match(r'^(\d+(?:\.\d+)+)(?=[А-ЯЁA-Z])', text)
                     questions = re.fullmatch(r'вопросы и задания к разделу (\d+)', name) if book else None
-                    if book and r.get('tree_chapter_number'):
+                    if named_tree and r.get('tree_named_root'):
                         stack.clear()
+                        key = ''
+                    elif book and r.get('tree_chapter_number'):
+                        del stack[1 if named_tree and stack and stack[0][0] == '' else 0:]
                         key = r['tree_chapter_number']
+                    elif named_tree and stack and r.get('tree_lab_subheading'):
+                        del stack[r['tree_lab_subheading']:]
+                        key = name
+                    elif numbered_only and r.get('tree_closing_heading'):
+                        stack.clear()
+                        key = name
+                    elif book and stack and r.get('tree_roman_subheading'):
+                        del stack[1:]
+                        key = name
                     elif book and r.get('tree_chapter_title_part'):
                         kind = 'section_title_part'
                     elif questions and stack and stack[0][0] == questions[1]:
@@ -127,6 +143,8 @@ def reconstruct(rows, *, numbered_only=False, heading_overrides=(), stop_before=
                     elif number:
                         key = number[1].upper()
                         while stack and not key.startswith(stack[-1][0] + '.'):
+                            if named_tree and len(stack) == 1 and stack[0][0] == '':
+                                break
                             if key.isdigit() and stack[-1][0] == 'предисловие':
                                 break
                             stack.pop()
