@@ -3,6 +3,7 @@ import argparse
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -57,15 +58,41 @@ def review_outline(rows):
     return nodes
 
 
+def ocr_mode(doc):
+    damaged = readable = 0
+    scan = False
+    for page in doc:
+        text = page.get_text()
+        useful = sum(ch.isalnum() for ch in text)
+        invalid = sum(ch == '\ufffd' or (not ch.isprintable() and ch not in '\r\n\t') for ch in text)
+        letters = sum(len(word) for word in re.findall(r'[^\W\d_]{2,}', text)) if invalid >= 20 else 0
+        if invalid >= 20 and invalid >= letters:
+            damaged += 1
+        elif useful >= 20:
+            readable += 1
+        elif len(text.strip()) < 20 and page.get_image_info():
+            # A blank bitmap page is not evidence of scanned text.
+            sample = page.get_pixmap(matrix=fitz.Matrix(.3, .3), colorspace=fitz.csGRAY, alpha=False)
+            pixels = sample.samples
+            scan |= bool(pixels and max(pixels) - min(pixels) >= 35)
+    # shortcut: preserve readable native pages; mixed damage needs per-page OCR.
+    if damaged >= min(2, len(doc)) and not readable:
+        return 'full'
+    return 'auto' if scan else None
+
+
 def analyze(pdf, folder):
     with fitz.open(pdf) as doc:
         if not doc.is_pdf or doc.needs_pass or not len(doc):
             raise ValueError('Нужен PDF с доступными страницами без пароля.')
-        ocr = any(len(page.get_text().strip()) < 20 and page.get_image_info() for page in doc)
+        mode = ocr_mode(doc)
+        ocr = mode is not None
     args = [sys.executable, str(ROOT / 'experiment.py'), str(pdf),
             str(folder), '--models', str(ROOT / 'models')]
     if ocr:
         args.append('--ocr')
+    if mode == 'full':
+        args.append('--force-ocr')
     subprocess.run(args, env=dict(os.environ, HF_HUB_OFFLINE='1'), check=True)
     with gzip.open(folder / (pdf.stem + '_1-end.json.gz'), 'rt', encoding='utf-8') as f:
         raw = json.load(f)['blocks']
@@ -96,8 +123,10 @@ def analyze(pdf, folder):
         for block in blocks:
             if block['block_id'] in linked_pages:
                 block['reference_pages'] = linked_pages[block['block_id']]
-    (folder / 'outline.json').write_text(json.dumps(dict(review=review, ocr=ocr, nodes=nodes,
-                                                        sections=sections)))
+    outline = dict(review=review, ocr=ocr, nodes=nodes, sections=sections)
+    if bounds['status'] == 'partial':
+        outline.update(partial=True, review_ranges=bounds['review_ranges'])
+    (folder / 'outline.json').write_text(json.dumps(outline))
 
 
 class Viewer:
@@ -339,6 +368,12 @@ class Viewer:
             if data['review']:
                 self.heading.configure(text='Предварительное дерево')
                 msg = 'Границы требуют проверки. Раскройте ветку стрелкой слева.'
+            elif data.get('partial'):
+                self.heading.configure(text='Частично восстановленное дерево')
+                ranges = data['review_ranges']
+                pages = ', '.join(str(r['start_page']) if r['start_page'] == r['end_page']
+                                  else f"{r['start_page']}–{r['end_page']}" for r in ranges)
+                msg = f'Неразобранные блоки требуют проверки на страницах PDF {pages}.'
             else:
                 msg = 'Дерево построено. Выберите раздел, чтобы открыть его страницу.'
             mode = 'Tesseract rus+eng' if data['ocr'] else 'Текст PDF'

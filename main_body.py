@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from object_refs import bibliography_references, resolve_references
-from heading_evidence import key, match_entries, printed
+from heading_evidence import key, match_entries, printed, printed_entries
 from hierarchy import CAPTION, FURNITURE, NUMBER, ROOT, reconstruct, section_heading
 from section_chunks import section_chunks, section_fragments
 
@@ -184,7 +184,24 @@ def partition(blocks, start=None, end=None, *, pdf=None):
         return any(r['modality'] == 'text' and len((r['text_clean'] or '').split()) >= 6
                    and not re.search(r'\.{3,}|…', r['text_clean']) for r in rows[begin + 1:stop])
 
-    if not roots and len(decimal) >= 3 and [int(n) for _, n in decimal] == list(range(1, len(decimal) + 1)):
+    def has_first_subsection(i, j, chapter):
+        for k in range(i + 1, j):
+            row = rows[k]
+            if row['modality'] != 'heading':
+                continue
+            if BACK.fullmatch(names[k]) or names[k] == 'литература' or names[k].startswith('приложение'):
+                break
+            number = NUMBER.match(row['text_clean'].strip())
+            if number and number[1] == chapter + '.1' and has_body_text(k, j):
+                return True
+        return False
+
+    series = [int(n) for _, n in decimal]
+    if not roots and series == list(range(1, len(decimal) + 1)) and (
+        len(decimal) >= 3 or (len(decimal) == 2 and not any(FRONT.get(n) == 'contents' for n in names)
+                              and all(has_first_subsection(i, j, n) for (i, n), (j, _) in
+                                      zip(decimal, decimal[1:] + [(len(rows), '')])))
+    ):
         if (rows[decimal[0][0]]['page'] < rows[decimal[-1][0]]['page']
                 and not any(r['modality'] == 'heading' and re.match(r'^приложение\b', n)
                             for r, n in zip(rows[:decimal[0][0]], names))
@@ -418,10 +435,12 @@ def restore_from_contents(rows, entries):
         return rows, []
 
     existing = set()
+    sibling_positions = {}
     for r in headings.values():
         number = NUMBER.match((r['text_clean'] or '').strip())
         if number:
             existing.add((r['tree_parent_id'], number[1]))
+            sibling_positions[r['tree_parent_id'], number[1]] = int(r['sequence'])
 
     # shortcut: recover only dotted subsections with an existing parent, revisit missing whole branches separately.
     targets = defaultdict(list)
@@ -443,6 +462,12 @@ def restore_from_contents(rows, entries):
     boundaries = {}
     for row in main:
         title = (row['text_clean'] or '').strip()
+        marker = row.get('list_marker', '').strip()
+        list_title = (row['tree_type'] == row['modality'] == 'list_item' and len(title.split()) <= 20
+                      and title and title[-1] not in '.;:!?' and not CAPTION.match(title)
+                      and re.fullmatch(r'\d+(?:\.\d+)+\.?', marker))
+        if list_title:
+            title = marker + ' ' + title
         number = NUMBER.match(title)
         if not number or number[1] not in by_number:
             continue
@@ -450,7 +475,16 @@ def restore_from_contents(rows, entries):
         identity = page, code, title_key
         if identity in targets:
             matches[identity].append(row)
-        if row['tree_type'] == row['modality'] == 'text':
+        if list_title and identity in targets:
+            prefix, _, part = code.rpartition('.')
+            parent, = targets[identity] if len(targets[identity]) == 1 else ('',)
+            prev = sibling_positions.get((parent, f'{prefix}.{int(part) - 1}'))
+            following = sibling_positions.get((parent, f'{prefix}.{int(part) + 1}'))
+            if (headings.get(parent, {}).get('tree_chapter_number') and prev is not None
+                    and following is not None and prev < int(row['sequence']) < following
+                    and parent in json.loads(row['tree_path'])):
+                boundaries[row['document_id'], row['block_id']] = parent, code
+        elif row['tree_type'] == row['modality'] == 'text':
             path = json.loads(row['tree_path'])
             parents = {parent for expected_page, expected_title, parent in by_number[code]
                        if (page == expected_page or title_key == expected_title) and parent in path}
@@ -472,18 +506,98 @@ def restore_from_contents(rows, entries):
     # An unresolved sibling can end a recovered branch without becoming a tree node.
     overrides = {(r['document_id'], r['block_id']) for r in main if r['block_id'] in recovered}
     stop_before = {block: boundary for block, boundary in boundaries.items() if block not in overrides}
-    updated = {r['block_id']: r for r in reconstruct(main, numbered_only=True, heading_overrides=overrides,
+    prepared = [dict(r, tree_numbered_subheading=True, tree_title=r['list_marker'].strip() + ' ' + r['text_clean'])
+                if r['block_id'] in recovered and r['modality'] == 'list_item' else r for r in main]
+    updated = {r['block_id']: r for r in reconstruct(prepared, numbered_only=True, heading_overrides=overrides,
                                                      stop_before=stop_before)}
     return [updated.get(r['block_id'], r) for r in rows], [r['block_id'] for r in main if r['block_id'] in recovered]
 
 
+def partial_tree(rows):
+    """Keep independently supported chapter spans after global boundary detection fails."""
+    index_pages = {r['page'] for r in rows if r['modality'] == 'document_index'}
+    toc_pages = {r['page'] for r in rows if (r['modality'] == 'heading' or r['page'] in index_pages)
+                 and FRONT.get(r['text_clean'].strip().casefold()) == 'contents'}
+    if not toc_pages:
+        return None
+    by_page = defaultdict(list)
+    for row in rows:
+        by_page[row['page']].append(row['text_clean'].strip())
+    for page in sorted(by_page):
+        lines = by_page[page]
+        leaders = sum(bool(TOC_LEADER.search(line)) for line in lines)
+        if page - 1 in toc_pages and (page in index_pages or (leaders >= 3 and leaders * 2 > len(lines))):
+            toc_pages.add(page)
+    toc_titles = set()
+    for page in sorted(toc_pages):
+        pending = ''
+        for line in by_page[page]:
+            if NUMBER.match(line) or NAMED_ROOT.match(line.casefold()):
+                pending = line
+            elif pending:
+                pending += ' ' + line
+            if TOC_LEADER.search(line):
+                toc_titles.add(key(TOC_LEADER.sub('', pending).strip()))
+                pending = ''
+    # An OCR index may expose one word per block instead of complete entries.
+    index_text = [' '.join(re.findall(r'[^\W_]+', ' '.join(by_page[p]).casefold()))
+                  for p in index_pages & toc_pages]
+    roots = defaultdict(list)
+    for i, row in enumerate(rows):
+        title = row['text_clean'].strip()
+        if row['modality'] != 'heading' or row['page'] <= max(toc_pages):
+            continue
+        named = NAMED_ROOT.match(title.casefold())
+        plain = re.match(r'^([1-9]\d*)\.?\s+\S', title)
+        if not (named or plain):
+            continue
+        tokens = ' '.join(re.findall(r'[^\W_]+', title.casefold()))
+        if key(title) not in toc_titles and not any(f' {tokens} ' in f' {page} ' for page in index_text):
+            continue
+        if named and named[1] == 'часть':
+            roots['part'].append((i, int(named[2])))
+        elif plain:
+            roots['chapter'].append((i, int(plain[1])))
+    confirmed = {}
+    for style, series in roots.items():
+        numbers = [n for _, n in series]
+        if numbers[:2] != [1, 2] or numbers != sorted(set(numbers)):
+            continue
+        for (i, n), (j, following) in zip(series, series[1:]):
+            if following != n + 1 or rows[i]['page'] >= rows[j]['page']:
+                continue
+            children = [m[1] for r in rows[i + 1:j] if r['modality'] == 'heading'
+                        and (m := NUMBER.match(r['text_clean'].strip())) and m[1].count('.') == 1]
+            if children[:2] != [f'{n}.1', f'{n}.2'] or any(not code.startswith(f'{n}.') for code in children):
+                continue
+            if sum(r['modality'] == 'text' and len(r['text_clean'].split()) >= 6 for r in rows[i:j]) < 2:
+                continue
+            flag = {'tree_named_root': True} if style == 'part' else {'tree_chapter_number': str(n)}
+            confirmed.update((r['block_id'], dict(r, zone='main'))
+                             for r in reconstruct([dict(rows[i], **flag), *rows[i + 1:j]], numbered_only=True))
+    if not confirmed:
+        return None
+
+    result = [confirmed.get(r['block_id'], dict(r, zone='contents' if r['page'] in toc_pages else 'unclassified'))
+              for r in rows]
+    ranges = []
+    for row in result:
+        if row['zone'] != 'unclassified':
+            continue
+        seq = int(row['sequence'])
+        if not ranges or seq != ranges[-1]['end_sequence'] + 1:
+            ranges.append(dict(start_sequence=seq, start_page=row['page']))
+        ranges[-1].update(end_sequence=seq, end_page=row['page'])
+    return dict(status='partial', start=None, end=None, review_ranges=ranges), result, []
+
+
 def build_tree(raw, pdf=None, start=None, end=None):
     bounds, rows = partition(raw, start, end, pdf=pdf)
-    if pdf is None or bounds.get('reason') == 'ambiguous_named_roots':
-        return bounds, rows, []
-    if bounds['status'] == 'review' or (start and not any(
+    if bounds.get('reason') == 'ambiguous_named_roots':
+        return partial_tree(rows) or (bounds, rows, [])
+    if pdf is not None and (bounds['status'] == 'review' or (start and not any(
             r.get('tree_chapter_number') or ROOT.match(section_heading(r['text_clean']))
-            for r in rows if r['zone'] == 'main' and r['tree_type'] == 'heading')):
+            for r in rows if r['zone'] == 'main' and r['tree_type'] == 'heading'))):
         from font_tree import apply_styles, font_sections
 
         detected = font_sections(pdf, rows, FRONT, BACK, start, end)
@@ -498,9 +612,22 @@ def build_tree(raw, pdf=None, start=None, end=None):
                     r['zone'] = 'contents'
             apply_styles(rows, styles)
             return bounds, rows, list(styles)
-    pages = {r['page'] for r in rows if r['zone'] == 'contents'}
-    rows, recovered = restore_from_contents(rows, printed(pdf, pages))
-    return bounds, rows, recovered
+    if bounds['status'] == 'review':
+        return partial_tree(rows) or (bounds, rows, [])
+    contents = [r for r in rows if r['zone'] == 'contents']
+    if not contents:
+        return bounds, rows, []
+    lines = (' '.join(filter(None, (r.get('list_marker'), r['text_clean']))) for r in contents)
+    rebuilt, recovered = restore_from_contents(rows, printed_entries('\n'.join(lines)))
+    if pdf is not None and any(
+        r['zone'] == 'main' and r['tree_type'] == r['modality'] == 'text'
+        and (number := NUMBER.match(r['text_clean'].strip())) and '.' in number[1] for r in rebuilt
+    ):
+        # A partial Docling contents can omit a misclassified subsection.
+        enriched, from_pdf = restore_from_contents(rows, printed(pdf, {r['page'] for r in contents}))
+        if from_pdf:
+            return bounds, enriched, from_pdf
+    return bounds, rebuilt, recovered
 
 
 if __name__ == '__main__':
@@ -528,7 +655,7 @@ if __name__ == '__main__':
                   figure_references=resolve_references(blocks, 'figure'),
                   table_references=resolve_references(blocks, 'table'),
                   bibliography_references=bibliography_references(blocks, args.pdf))
-    if args.pdf is not None:
+    if recovered or args.pdf is not None:
         output['recovered_headings'] = recovered
     with NamedTemporaryFile(dir=args.target.parent, delete=False) as f:
         pending = Path(f.name)

@@ -65,9 +65,12 @@ def main():
     parser.add_argument('--hierarchy', action='store_true')
     parser.add_argument('--pages', type=int, nargs=2, metavar=('FIRST', 'LAST'))
     parser.add_argument('--ocr', action='store_true', help='Enable local Tesseract (rus+eng)')
+    parser.add_argument('--force-ocr', action='store_true', help='Replace the native text layer with OCR')
     parser.add_argument('--tables', action='store_true', help='Run TableFormer and save its cells')
     parser.add_argument('--chunks', action='store_true', help='Export native and reconstructed section chunks')
     args = parser.parse_args()
+    if args.force_ocr and not args.ocr:
+        parser.error('--force-ocr requires --ocr')
     if not args.source.is_file():
         parser.error('Choose an existing PDF')
     if args.pages and not 1 <= args.pages[0] <= args.pages[1]:
@@ -76,7 +79,7 @@ def main():
     start, end = args.pages or (1, None)
     options = PdfPipelineOptions(do_ocr=args.ocr, do_table_structure=args.tables, artifacts_path=args.models)
     if args.ocr:
-        options.ocr_options = TesseractCliOcrOptions(lang=['rus', 'eng'])
+        options.ocr_options = TesseractCliOcrOptions(lang=['rus', 'eng'], force_full_page_ocr=args.force_ocr)
     options.accelerator_options.device = 'cpu'
     options.accelerator_options.num_threads = 4
     options.heading_hierarchy_options.enabled = args.hierarchy

@@ -26,7 +26,7 @@ def query(document, heading_id, mode):
         ref = section['heading_id']
         if ref and mode != 'paragraphs':
             row = headings[ref]
-            title = ' '.join(filter(None, (row.get('list_marker'), row.get('tree_title') or row['text_clean'])))
+            title = row.get('tree_title') or ' '.join(filter(None, (row.get('list_marker'), row['text_clean'])))
             result.append(dict(type='heading', text=title, block_id=ref, page=row['page'], tree_path=path))
         if mode == 'outline':
             continue

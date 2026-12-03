@@ -135,7 +135,7 @@ def section_chunks(sections):
 def chunk_variants(doc, chunker, native_chunks, blocks):
     by_id = {row['block_id']: row for row in blocks}
     paths = {ref: tuple(json.loads(row['tree_path'])) for ref, row in by_id.items()}
-    titles = {ref: ' '.join(filter(None, (row.get('list_marker'), row.get('tree_title') or row['text_clean'])))
+    titles = {ref: row.get('tree_title') or ' '.join(filter(None, (row.get('list_marker'), row['text_clean'])))
               for ref, row in by_id.items() if row['tree_type'] == 'heading'}
     serializer = chunker.serializer_provider.get_serializer(doc=doc)
     native, reconstructed = [], []
