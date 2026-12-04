@@ -53,7 +53,7 @@ class SectionChunksTest(unittest.TestCase):
         self.assertEqual(chunks, [
             dict(tree_path=['2'], text='intro', block_ids=['intro'], pages=[2]),
             dict(tree_path=['2', '2.1'], text=child['clean_text'],
-                 block_ids=['first', 'continued', 'caption', 'table'], pages=[2, 3]),
+                 block_ids=['first', 'continued', 'caption'], pages=[2, 3]),
             dict(tree_path=['2'], text='ambiguous', block_ids=['ambiguous'], pages=[3]),
         ])
         self.assertEqual(section_chunks(section_fragments(rows, review=True)), [])
@@ -64,6 +64,36 @@ class SectionChunksTest(unittest.TestCase):
         self.assertEqual(ambiguous['tree_path'], ['2'])
         self.assertEqual((empty['heading_id'], empty['blocks'], sub['blocks']), ('3', [], []))
         self.assertEqual(section_fragments(rows, review=True)[-1]['text'], 'back')
+
+    def test_own_text_keeps_reading_order_and_excludes_only_local_object_content(self):
+        def row(ref, kind, text, path=('a',), box=None, **extras):
+            return dict(document_id='doc', block_id=ref, tree_path=json.dumps(path), tree_type=kind,
+                        modality=kind, page=1, text_clean=text, zone='main', bbox=box, **extras)
+
+        def box(l, t, r, b):
+            return dict(l=l, t=t, r=r, b=b, coord_origin='TOPLEFT')
+
+        rows = [
+            row('a', 'heading', 'Глава'),
+            row('link', 'text', 'См. рисунок 1.'),
+            row('figure-a', 'figure', '', caption_ids=['figure-caption', 'neighbor']),
+            row('figure-caption', 'text', 'Рисунок 1 — вид сверху'),
+            row('grid-caption', 'caption', 'Таблица 1 — состав', box=box(10, 15, 100, 20)),
+            row('table-a', 'table', '', box=box(10, 25, 100, 80)),
+            row('cell-a', 'text', 'Значение', box=box(20, 35, 80, 45)),
+            row('list-a', 'list_item', 'Физико-химический анализ', box=box(20, 76, 80, 86)),
+            row('a.1', 'heading', 'Подраздел', ('a', 'a.1')),
+            row('neighbor', 'text', 'Текст внутри дерева другого раздела', ('a', 'a.1'), box=box(20, 55, 80, 65)),
+            row('figure-b', 'figure', '', ('a', 'a.1')),
+        ]
+        parent, child = section_fragments(rows)
+        self.assertEqual(parent['document_id'], 'doc')
+        self.assertEqual(parent['clean_text'], 'См. рисунок 1.\n\nФизико-химический анализ')
+        self.assertEqual(parent['text_block_ids'], ['link', 'list-a'])
+        self.assertEqual((parent['figure_ids'], parent['table_ids']), (['figure-a'], ['table-a']))
+        self.assertIn('Значение', parent['text'])
+        self.assertEqual(child['text_block_ids'], ['neighbor'])
+        self.assertEqual((child['figure_ids'], child['table_ids']), (['figure-b'], []))
 
     def test_repeated_its_caption_at_page_margin(self):
         def row(ref, page, kind, text, top):

@@ -18,6 +18,10 @@ class SectionQueryTest(unittest.TestCase):
                                  ('text', '2', ['2', 'intro', '2.1', 'one', 'cont']),
                                  ('paragraphs', '2.1', ['one'])]:
             self.assertEqual([r['block_id'] for r in query(doc, node, mode)], refs)
+        doc['sections'] = [dict(heading_id='2', clean_text='старый экспорт')]
+        own = query(doc, '2', 'own')
+        self.assertEqual((own['clean_text'], own['text_block_ids']), ('intro', ['intro']))
+        self.assertEqual((own['figure_ids'], own['table_ids']), ([], []))
         with self.assertRaises(ValueError):
             query(doc, 'missing', 'outline')
         doc['boundaries']['status'] = 'review'

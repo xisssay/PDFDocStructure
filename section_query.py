@@ -13,11 +13,17 @@ def query(document, heading_id, mode):
     headings = {r['block_id']: r for r in rows if r['tree_type'] == 'heading' and r['zone'] == 'main'}
     if heading_id not in headings:
         raise ValueError(f'Заголовок основной части не найден: {heading_id}')
-    if mode not in ('outline', 'text', 'paragraphs'):
+    if mode not in ('outline', 'text', 'paragraphs', 'own'):
         raise ValueError(f'Неизвестный вид запроса: {mode}')
     sections = document.get('sections')
-    if sections is None or any('clean_text' not in s for s in sections):
+    if sections is None or any('text_block_ids' not in s for s in sections):
         sections = section_fragments(rows)
+    if mode == 'own':
+        section = next((s for s in sections if s['heading_id'] == heading_id), None)
+        if section is None:
+            raise ValueError(f'Текст раздела не найден: {heading_id}')
+        return {key: section[key] for key in ('document_id', 'heading_id', 'tree_path',
+                                             'clean_text', 'text_block_ids', 'figure_ids', 'table_ids')}
     result = []
     for section in sections:
         path = section['tree_path']
@@ -41,7 +47,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tree')
     parser.add_argument('heading_id', help='block_id of the heading in this export')
-    parser.add_argument('mode', choices=['outline', 'text', 'paragraphs'])
+    parser.add_argument('mode', choices=['outline', 'text', 'paragraphs', 'own'])
     args = parser.parse_args()
     with gzip.open(args.tree, 'rt', encoding='utf-8') as stream:
         document = json.load(stream)

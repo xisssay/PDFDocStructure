@@ -2,9 +2,10 @@
 import json
 import re
 from collections import defaultdict
-from itertools import groupby
+from itertools import groupby, pairwise
 
 from hierarchy import FURNITURE
+from object_refs import CAPTIONS, nearby
 
 
 WORD = r'[А-Яа-яЁёA-Za-z]+'
@@ -82,6 +83,41 @@ def running_its_captions(rows):
     return result
 
 
+def inside_table(box, grid):
+    if box['coord_origin'] != grid['coord_origin']:
+        return False
+    lo, hi = sorted((box['t'], box['b']))
+    table_lo, table_hi = sorted((grid['t'], grid['b']))
+    return grid['l'] <= box['l'] < box['r'] <= grid['r'] and table_lo <= lo < hi <= table_hi
+
+
+def object_text_ids(rows):
+    """Exclude object text using only the blocks in this contiguous fragment."""
+    objects = {'figure', 'table'}
+    attached = {ref for row in rows if row['tree_type'] in objects for ref in row.get('caption_ids', ())}
+    boxes = {row['block_id']: box for row in rows if (box := row.get('bbox'))
+             and box.get('coord_origin') in ('TOPLEFT', 'BOTTOMLEFT')
+             and all(box.get(coord) is not None for coord in ('l', 'r', 't', 'b'))}
+    for left, right in pairwise(rows):
+        if right['tree_type'] in objects:
+            left, right = right, left
+        kind = left['tree_type']
+        if (kind in objects and right['tree_type'] == 'caption'
+                and CAPTIONS[kind].match(right['text_clean'])
+                and left['block_id'] in boxes and right['block_id'] in boxes
+                and nearby(left, right, kind)):
+            attached.add(right['block_id'])
+    tables = defaultdict(list)
+    for row in rows:
+        if row['tree_type'] == 'table' and row['block_id'] in boxes:
+            tables[row['page']].append(boxes[row['block_id']])
+    for row in rows:
+        box = boxes.get(row['block_id'])
+        if row['tree_type'] in PROSE and box and any(inside_table(box, table) for table in tables[row['page']]):
+            attached.add(row['block_id'])
+    return attached
+
+
 def section_fragments(rows, *, review=False):
     """Build consecutive runs of content with their source blocks in reading order."""
     rows = list(rows)
@@ -102,20 +138,32 @@ def section_fragments(rows, *, review=False):
 
         heading = row['modality'] == 'heading' if review else kind == 'heading'
         path = [] if review else json.loads(row['tree_path'])
-        if heading or fragment is None or fragment['tree_path'] != path:
-            fragment = dict(heading_id=row['block_id'] if heading else None,
+        if (heading or fragment is None or fragment['tree_path'] != path
+                or fragment['document_id'] != row.get('document_id')):
+            fragment = dict(document_id=row.get('document_id'), heading_id=row['block_id'] if heading else None,
                             tree_path=path, blocks=[])
             sections.append(fragment)
         if not heading:
-            fragment['blocks'].append(dict(block_id=row['block_id'], page=row['page'],
-                                           type=kind, text=row['text_clean']))
-    known_words = {word.casefold() for section in sections for block in section['blocks']
-                   if block['type'] in PROSE for word in re.findall(rf'{WORD}(?:-{WORD})*', block['text'])}
+            fragment['blocks'].append(row)
+    known_words = {word.casefold() for section in sections for row in section['blocks']
+                   if row['tree_type'] in PROSE for word in re.findall(rf'{WORD}(?:-{WORD})*', row['text_clean'])}
     for section in sections:
-        for block in section['blocks']:
-            block['clean_text'] = clean_block(block, known_words)
-        section['clean_text'] = '\n\n'.join(b['clean_text'] for b in section['blocks'] if b['clean_text'])
-        section['text'] = '\n\n'.join(b['text'] for b in section['blocks'] if b['text'])
+        source_rows = section['blocks']
+        attached = object_text_ids(source_rows)
+        section['blocks'] = []
+        section['figure_ids'] = []
+        section['table_ids'] = []
+        for row in source_rows:
+            kind, ref = row['tree_type'], row['block_id']
+            block = dict(block_id=ref, page=row['page'], type=kind, text=row['text_clean'])
+            if kind in ('figure', 'table'):
+                section[f'{kind}_ids'].append(ref)
+            block['clean_text'] = '' if ref in attached or kind in ('figure', 'table') else clean_block(block, known_words)
+            section['blocks'].append(block)
+        included = [block for block in section['blocks'] if block['clean_text']]
+        section['text_block_ids'] = [block['block_id'] for block in included]
+        section['clean_text'] = '\n\n'.join(block['clean_text'] for block in included)
+        section['text'] = '\n\n'.join(block['text'] for block in section['blocks'] if block['text'])
     return sections
 
 
