@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from heading_evidence import key
+from section_chunks import valid_bbox
 
 
 def contents_titles(pdf, pages):
@@ -48,7 +49,9 @@ def heading_styles(pdf, candidates):
         for spec in page.findall('fontspec'):
             fonts[spec.get('id')] = float(spec.get('size')), 'bold' in spec.get('family').lower()
         for row in by_page[int(page.get('number'))]:
-            box = row['bbox']
+            box = row.get('bbox')
+            if not valid_bbox(box):
+                continue
             y1, y2 = sorted((box['t'], box['b']))
             if box['coord_origin'] == 'BOTTOMLEFT':
                 y1, y2 = float(page.get('height')) - y2, float(page.get('height')) - y1

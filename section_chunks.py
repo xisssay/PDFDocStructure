@@ -1,5 +1,6 @@
 """Attach reconstructed section paths to Docling chunks."""
 import json
+import math
 import re
 from collections import defaultdict
 from itertools import groupby, pairwise
@@ -14,6 +15,19 @@ SOFT_WRAP = re.compile(r'(?<=[А-Яа-яЁёA-Za-z])\u00ad[ \t]+(?=[А-Яа-яЁ
 SINGLE_BREAK = re.compile(r'(?<!\n)[ \t]*\n[ \t]*(?![ \t]*\n)')
 PROSE = {'text', 'list_item'}
 EXTRACTED_HYPHEN = re.compile(r'(?<=\w)hyphenminus|hyphenminus(?=\w)')
+
+
+def _coordinate(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def valid_page(page):
+    return type(page) is int and page >= 1
+
+
+def valid_bbox(box):
+    return (isinstance(box, dict) and box.get('coord_origin') in ('TOPLEFT', 'BOTTOMLEFT')
+            and all(_coordinate(box.get(k)) for k in ('l', 't', 'r', 'b')))
 
 
 def clean_block(block, known_words):
@@ -52,14 +66,17 @@ def running_its_captions(rows):
     captions = []
     seen_pages = set()
     for row in rows:
-        page = row['page']
+        page = row.get('page')
+        if not valid_page(page):
+            continue
         first = page not in seen_pages
         seen_pages.add(page)
         text = ' '.join(row['text_clean'].upper().split())
         if not text.startswith('ИТС ') or not FURNITURE.fullmatch(text):
             continue
         box = row.get('bbox')
-        if not isinstance(box, dict) or box.get('t') is None or not box.get('coord_origin'):
+        if (not isinstance(box, dict) or not _coordinate(box.get('t'))
+                or box.get('coord_origin') not in ('TOPLEFT', 'BOTTOMLEFT')):
             continue
         key = (text, box['coord_origin'])
         if row['tree_type'] == 'caption':
@@ -73,8 +90,8 @@ def running_its_captions(rows):
             if page == row['page']:
                 continue
             # A landscape page changes the PDF y coordinate of the same running head.
-            same_margin = (first and other_first and other.get('l') is not None
-                           and box.get('l') is not None and abs(box['l'] - other['l']) <= 2)
+            same_margin = (first and other_first and _coordinate(other.get('l'))
+                           and _coordinate(box.get('l')) and abs(box['l'] - other['l']) <= 2)
             if abs(box['t'] - other['t']) <= 2 or same_margin:
                 witnesses.add(page)
             if len(witnesses) >= 2:
@@ -95,9 +112,8 @@ def object_text_ids(rows):
     """Exclude object text using only the blocks in this contiguous fragment."""
     objects = {'figure', 'table'}
     attached = {ref for row in rows if row['tree_type'] in objects for ref in row.get('caption_ids', ())}
-    boxes = {row['block_id']: box for row in rows if (box := row.get('bbox'))
-             and box.get('coord_origin') in ('TOPLEFT', 'BOTTOMLEFT')
-             and all(box.get(coord) is not None for coord in ('l', 'r', 't', 'b'))}
+    boxes = {row['block_id']: row['bbox'] for row in rows
+             if valid_page(row.get('page')) and valid_bbox(row.get('bbox'))}
     for left, right in pairwise(rows):
         if right['tree_type'] in objects:
             left, right = right, left
@@ -155,7 +171,7 @@ def section_fragments(rows, *, review=False):
         section['table_ids'] = []
         for row in source_rows:
             kind, ref = row['tree_type'], row['block_id']
-            block = dict(block_id=ref, page=row['page'], type=kind, text=row['text_clean'])
+            block = dict(block_id=ref, page=row.get('page'), type=kind, text=row['text_clean'])
             if kind in ('figure', 'table'):
                 section[f'{kind}_ids'].append(ref)
             block['clean_text'] = '' if ref in attached or kind in ('figure', 'table') else clean_block(block, known_words)
@@ -191,7 +207,8 @@ def chunk_variants(doc, chunker, native_chunks, blocks):
     def record(items, text, headings, source):
         return dict(source_chunk=source, text=text, headings=headings,
                     block_ids=list(dict.fromkeys(item.self_ref for item in items)),
-                    pages=sorted({prov.page_no for item in items for prov in item.prov}))
+                    pages=sorted({p for item in items for prov in item.prov
+                                  if valid_page(p := getattr(prov, 'page_no', None))}))
 
     for source, chunk in enumerate(native_chunks):
         items = chunk.meta.doc_items

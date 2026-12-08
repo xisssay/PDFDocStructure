@@ -14,7 +14,7 @@ from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChu
 from docling_core.types.doc import ContentLayer, DocItemLabel, ListItem, PictureItem, TableItem
 from docling_core.types.doc.document import DEFAULT_CONTENT_LAYERS
 from hierarchy import reconstruct
-from section_chunks import chunk_variants
+from section_chunks import chunk_variants, valid_bbox, valid_page
 
 def extract(doc, name, include_tables=False, native_chunks=None):
     chunks = defaultdict(list)
@@ -28,15 +28,26 @@ def extract(doc, name, include_tables=False, native_chunks=None):
     introductions = [item for item in items if getattr(item, 'text', '').strip().casefold() == 'введение']
     pages_seen = set()
     for item in items:
-        page = item.prov[0].page_no
+        locations = []
+        for part in item.prov:
+            page = getattr(part, 'page_no', None)
+            if not valid_page(page):
+                continue
+            box = getattr(part, 'bbox', None)
+            bbox = box.model_dump(mode='json') if box is not None else None
+            locations.append(dict(page=page, bbox=bbox if valid_bbox(bbox) else None))
+        if not locations:
+            continue
+        page, bbox = locations[0]['page'], locations[0]['bbox']
         if item.content_layer == ContentLayer.FURNITURE:
             # A repeated header is furniture even when it matches a section title.
             if (item.label != DocItemLabel.PAGE_HEADER or page in pages_seen
                     or len(introductions) != 1 or item.self_ref != introductions[0].self_ref):
                 continue
-            box = item.prov[0].bbox
+            if bbox is None or page not in doc.pages:
+                continue
             width = doc.pages[page].size.width
-            if abs((box.l + box.r) / 2 - width / 2) > width * 0.1:
+            if abs((bbox['l'] + bbox['r']) / 2 - width / 2) > width * 0.1:
                 continue
         pages_seen.add(page)
         label = item.label.value
@@ -44,10 +55,12 @@ def extract(doc, name, include_tables=False, native_chunks=None):
         if item.content_layer == ContentLayer.FURNITURE:
             modality = 'text'
         rows.append(dict(document_id=name, sequence=len(rows), block_id=item.self_ref,
-                         page=item.prov[0].page_no, bbox=item.prov[0].bbox.model_dump(mode='json'),
+                         page=page, bbox=bbox,
                          modality=modality, heading_level=getattr(item, 'level', None),
                          text_clean=getattr(item, 'text', ''), parent_ref=item.parent.cref if item.parent else '',
                          chunk_headings=chunks[item.self_ref]))
+        if len(locations) > 1:
+            rows[-1]['provenance'] = locations
         if isinstance(item, (PictureItem, TableItem)) and item.captions:
             rows[-1]['caption_ids'] = [ref.cref for ref in item.captions]
         if isinstance(item, ListItem) and item.enumerated and item.marker:
